@@ -6,23 +6,9 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-/* ============================================================
- * Variables de entorno (en Render -> Environment)
- * ------------------------------------------------------------
- * MP_ACCESS_TOKEN=...
- * BREVO_API_KEY=...              (API key de Brevo, empieza con xkeysib-)
- * MAIL_FROM=puntonorte.mkt@gmail.com   (remitente VERIFICADO en Brevo)
- * MAIL_FROM_NAME=Punto Norte
- * BACKEND_URL=https://tu-backend.onrender.com
- * FRONTEND_URL=https://tu-app.vercel.app
- * MP_WEBHOOK_SECRET=...          (opcional)
- * ============================================================ */
-
 const PORT = process.env.PORT || 3000;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 const BACKEND_URL = process.env.BACKEND_URL;
-
-// El frontend manda la URL completa del PDF (campo urlPDF de Firestore).
 
 // ------------------------------------------------------------
 // Mercado Pago
@@ -96,9 +82,12 @@ const nombreArchivoSeguro = (s) =>
     String(s).replace(/[\\/:*?"<>|]/g, "").trim().slice(0, 100) || "resumen";
 
 async function obtenerPdfBuffer(pdfUrl) {
-    const response = await fetch(pdfUrl);
+    const response = await fetch(pdfUrl, {
+        headers: { Authorization: `token ${process.env.GITHUB_TOKEN}` },
+        signal: AbortSignal.timeout(30000),
+    });
     if (!response.ok) {
-        throw new Error(`No se pudo descargar el PDF (${response.status}) desde ${pdfUrl}`);
+        throw new Error(`No se pudo descargar el PDF (${response.status})`);
     }
     return Buffer.from(await response.arrayBuffer());
 }
@@ -120,7 +109,7 @@ const pagosEnProceso = new Set();
 // Validación de firma del webhook (solo si definís MP_WEBHOOK_SECRET)
 function firmaValida(req) {
     const secret = process.env.MP_WEBHOOK_SECRET;
-    if (!secret) return true;
+    if (!secret) return false;
 
     const xSignature = req.get("x-signature");
     const xRequestId = req.get("x-request-id");
@@ -149,66 +138,53 @@ function firmaValida(req) {
     }
 }
 
+async function obtenerProducto(id) {
+    const sid = String(id ?? "");
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(sid)) return null;
+
+    const url = `https://firestore.googleapis.com/v1/projects/${process.env.FIREBASE_PROJECT_ID}/databases/(default)/documents/resumenes/${encodeURIComponent(sid)}`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`Firestore respondió ${r.status}`);
+
+    const { fields = {} } = await r.json();
+    const price = Number(fields.price?.integerValue ?? fields.price?.doubleValue);
+    const title = fields.title?.stringValue;
+    const pdfUrl = fields.urlPDF?.stringValue;
+
+    if (!title || !(price > 0) || !urlPdfValida(pdfUrl)) return null;
+    return { id: sid, title, price, pdfUrl };
+}
+
 // ------------------------------------------------------------
 // POST /create_preference
 // Recibe lo que manda tu frontend: { title, price, id }
 // ------------------------------------------------------------
 app.post("/create_preference", async (req, res) => {
     try {
-        const { title, price, id, pdfUrl } = req.body;
-
-        const invalidos = [];
-        if (!title) invalidos.push("title");
-        if (!(Number(price) > 0)) invalidos.push("price");
-        if (id === undefined || id === null || String(id).length === 0 || String(id).length > 100) {
-            invalidos.push("id");
+        const producto = await obtenerProducto(req.body?.id);
+        if (!producto) {
+            return res.status(404).json({ error: "Resumen no encontrado" });
         }
-        if (!urlPdfValida(pdfUrl)) invalidos.push("pdfUrl");
-
-        if (invalidos.length > 0) {
-            console.error("❌ create_preference: campos inválidos:", invalidos, "body:", JSON.stringify(req.body));
-            return res.status(400).json({
-                error: "Datos del producto inválidos",
-                campos: invalidos,
-            });
-        }
+        const { id, title, price, pdfUrl } = producto;
 
         const body = {
-            items: [
-                {
-                    id: String(id),
-                    title: String(title),
-                    unit_price: Number(price),
-                    quantity: 1,
-                    currency_id: "ARS",
-                },
-            ],
+            items: [{ id, title, unit_price: price, quantity: 1, currency_id: "ARS" }],
             external_reference: `${id}-${Date.now()}`,
-            // Lo guardamos para recuperarlo en el webhook
-            metadata: {
-                product_id: String(id),
-                title: String(title),
-                pdf_url: String(pdfUrl),
-            },
+            metadata: { product_id: id, title, pdf_url: pdfUrl },
             back_urls: {
                 success: `${FRONTEND_URL}/`,
                 failure: `${FRONTEND_URL}/`,
                 pending: `${FRONTEND_URL}/`,
             },
+            notification_url: `${BACKEND_URL}/webhook`,
         };
-
-        if (BACKEND_URL) {
-            body.notification_url = `${BACKEND_URL}/webhook`;
-        }
 
         const result = await new Preference(client).create({ body });
         res.json({ init_point: result.init_point });
     } catch (err) {
-        console.error("DETALLE DEL ERROR DE MP:", JSON.stringify(err, null, 2));
-        res.status(500).json({
-            error: "Error al crear la preferencia de pago",
-            details: err.message,
-        });
+        console.error("Error al crear la preferencia:", JSON.stringify(err, null, 2));
+        res.status(500).json({ error: "Error al crear la preferencia de pago" });
     }
 });
 
@@ -245,13 +221,6 @@ app.post("/webhook", async (req, res) => {
 
             if (pago.status !== "approved") return;
 
-            // Para diagnosticar: qué datos del comprador mandó MP
-            console.log("👤 Datos del pagador:", JSON.stringify({
-                payer: pago.payer,
-                additional_info_payer: pago.additional_info?.payer,
-                metadata: pago.metadata,
-            }));
-
             const productId = pago.metadata?.product_id ?? pago.additional_info?.items?.[0]?.id;
             const titulo = pago.metadata?.title ?? pago.additional_info?.items?.[0]?.title ?? "Resumen";
 
@@ -267,14 +236,12 @@ app.post("/webhook", async (req, res) => {
             const adjunto = [{ filename: `${nombreArchivoSeguro(titulo)}.pdf`, content: pdfBuffer }];
 
             if (emailComprador) {
-                console.log(`📧 Enviando "${titulo}" a ${emailComprador}`);
                 await enviarEmail({
                     to: emailComprador,
                     subject: `¡Tu resumen de ${titulo} ya está aquí! 🎓`,
                     text: `¡Hola! Gracias por tu compra. Adjunto a este correo encontrarás tu resumen de ${titulo} en formato PDF.`,
                     attachments: adjunto,
                 });
-                console.log(`✅ Correo enviado con éxito a ${emailComprador} (pago ${key})`);
             } else {
                 // Respaldo: MP no devolvió email. Te lo mandamos a vos para que lo reenvíes.
                 console.error(`⚠️ Pago ${key} sin email del comprador. Se envía el PDF al dueño.`);
