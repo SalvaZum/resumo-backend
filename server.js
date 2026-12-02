@@ -6,8 +6,18 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const PORT = process.env.PORT || 3000;
-const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
+const requeridas = [
+    "MP_ACCESS_TOKEN", "BREVO_API_KEY", "MAIL_FROM", "MP_WEBHOOK_SECRET",
+    "FIREBASE_PROJECT_ID", "FRONTEND_URL", "BACKEND_URL", "GITHUB_TOKEN",
+];
+const faltantes = requeridas.filter((k) => !process.env[k]);
+if (faltantes.length) {
+    console.error("Faltan variables de entorno:", faltantes.join(", "));
+    process.exit(1);
+}
+
+const PORT = process.env.PORT;
+const FRONTEND_URL = process.env.FRONTEND_URL;
 const BACKEND_URL = process.env.BACKEND_URL;
 
 // ------------------------------------------------------------
@@ -192,7 +202,6 @@ app.post("/create_preference", async (req, res) => {
 // POST /webhook
 // ------------------------------------------------------------
 app.post("/webhook", async (req, res) => {
-    console.log("🔔 Webhook recibido:", JSON.stringify(req.body));
 
     if (!firmaValida(req)) {
         console.error("❌ Firma de webhook inválida");
@@ -210,14 +219,12 @@ app.post("/webhook", async (req, res) => {
 
         const key = String(paymentId);
         if (pagosProcesados.has(key) || pagosEnProceso.has(key)) {
-            console.log(`↩️ Pago ${key} ya procesado o en proceso, se ignora`);
             return;
         }
         pagosEnProceso.add(key);
 
         try {
             const pago = await new Payment(client).get({ id: key });
-            console.log(`🔍 Estado del pago ${key}:`, pago.status);
 
             if (pago.status !== "approved") return;
 
@@ -231,7 +238,6 @@ app.post("/webhook", async (req, res) => {
             }
             const emailComprador = obtenerEmailComprador(pago);
 
-            console.log(`📥 Descargando PDF desde: ${pdfUrl}`);
             const pdfBuffer = await obtenerPdfBuffer(pdfUrl);
             const adjunto = [{ filename: `${nombreArchivoSeguro(titulo)}.pdf`, content: pdfBuffer }];
 
